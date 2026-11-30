@@ -58,9 +58,10 @@ def create_app(config: dict | None = None) -> Flask:
             return jsonify({"error": "not_found", "message": "接口不存在"}), 404
         return render_template("index.html"), 404
 
-    @app.errorhandler(sqlite3.OperationalError)
-    def handle_db_busy(error: sqlite3.OperationalError):
-        # 多线程/多请求争锁时给出可重试提示；事务已由 db 层回滚。
+    @app.errorhandler(sqlite3.DatabaseError)
+    def handle_db_busy(error: sqlite3.DatabaseError):
+        # 争锁（OperationalError）、约束/触发器中止（IntegrityError）等数据库
+        # 错误统一给出可重试提示；事务已由 db 层回滚，重试不会重复入账。
         return (
             jsonify({"error": "database_busy", "message": f"数据库繁忙，请稍后重试：{error}"}),
             503,

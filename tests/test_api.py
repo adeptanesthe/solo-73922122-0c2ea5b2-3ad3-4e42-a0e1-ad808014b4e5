@@ -311,17 +311,17 @@ def test_failed_liquidation_rolls_back(client):
 
     # 让方案生成阶段抛错（此时事务已开启但尚未写入），验证整单回滚：
     # 账户、挂单、回执均保持原样。
-    original = engine.plan_liquidation
+    original = engine.build_reductions
 
     def exploding_plan(*args, **kwargs):
         raise RuntimeError("boom")
 
-    db.engine.plan_liquidation = exploding_plan
+    db.engine.build_reductions = exploding_plan
     try:
         with pytest.raises(RuntimeError):
             liquidate(client, scenario_id, base_liquidation())
     finally:
-        db.engine.plan_liquidation = original
+        db.engine.build_reductions = original
 
     current = client.get(f"/api/scenarios/{scenario_id}").get_json()
     assert current["accounts"] == snapshot["accounts"]
@@ -350,8 +350,10 @@ def test_partial_write_failure_rolls_back_everything(client):
     finally:
         conn.close()
 
-    with pytest.raises(Exception):
-        liquidate(client, scenario_id, base_liquidation())
+        response = liquidate(client, scenario_id, base_liquidation())
+        # 触发器中止被统一映射为可重试的 503；事务已整体回滚。
+        assert response.status_code == 503
+        assert response.get_json()["error"] == "database_busy"
 
     current = client.get(f"/api/scenarios/{scenario_id}").get_json()
     assert current["accounts"] == snapshot["accounts"]

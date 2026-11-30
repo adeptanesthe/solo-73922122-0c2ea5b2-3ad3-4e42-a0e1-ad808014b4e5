@@ -54,6 +54,19 @@ CREATE TABLE IF NOT EXISTS receipts (
 );
 """
 
+# 旧库（SCHEMA_VERSION 之前）没有该索引：按户汇总挂单与按户倒序取最新单都要
+# 全表扫描。索引把 qty 一并放入，SUM/逐行定位都走覆盖索引，不回表。
+ORDERS_COVERING_INDEX = (
+    "CREATE INDEX IF NOT EXISTS idx_orders_scenario_account_seq "
+    "ON orders (scenario_id, account_no, seq DESC, qty)"
+)
+
+SCHEMA_VERSION = 1
+MIGRATIONS = [
+    # 版本 1：补挂单覆盖索引，供按户汇总与“从最新单起缩”定位。
+    [ORDERS_COVERING_INDEX],
+]
+
 
 class ScenarioNotFound(LookupError):
     pass
@@ -86,6 +99,12 @@ def init_db(path: str) -> None:
     conn = connect(path)
     try:
         conn.executescript(SCHEMA)
+        # user_version 记录老库迁移进度：0 为历史库，依次补跑迁移并升级。
+        current = conn.execute("PRAGMA user_version").fetchone()[0]
+        for version in range(current, SCHEMA_VERSION):
+            for statement in MIGRATIONS[version]:
+                conn.execute(statement)
+            conn.execute(f"PRAGMA user_version = {version + 1}")
     finally:
         conn.close()
 
@@ -266,10 +285,26 @@ def _build_receipt(
     }
 
 
+def _newest_orders_cursor(
+    conn: sqlite3.Connection, scenario_id: int, account_no: int
+):
+    """按入簿序倒序打开该户挂单游标（覆盖索引定位，不扫其他户的挂单）。"""
+    return conn.execute(
+        "SELECT seq, account_no, side, qty FROM orders "
+        "WHERE scenario_id = ? AND account_no = ? ORDER BY seq DESC",
+        (scenario_id, account_no),
+    )
+
+
 def process_liquidation(
     conn: sqlite3.Connection, scenario_id: int, payload: dict
 ) -> tuple[dict, bool]:
-    """办理穿仓单，返回（回执, 是否为幂等重放）。"""
+    """办理穿仓单，返回（回执, 是否为幂等重放）。
+
+    办单事务只读取账户全量（减仓分配需要）与**实际要缩撤的挂单行**：
+    先按户在覆盖索引上汇总挂单合计，再仅对超额户倒序取尾部若干张，
+    其余挂单由 SQLite 索引直接跳过。
+    """
     request = engine.normalize_liquidation(payload)
     request_payload = request.as_payload()
     request_hash = _request_hash(request_payload)
@@ -302,21 +337,49 @@ def process_liquidation(
                 (scenario_id,),
             )
         ]
-        orders = [
-            engine.ReduceOrder(
-                seq=row["seq"],
-                account_no=row["account_no"],
-                side=row["side"],
-                qty=row["qty"],
-            )
-            for row in conn.execute(
-                "SELECT seq, account_no, side, qty FROM orders "
-                "WHERE scenario_id = ? ORDER BY seq",
-                (scenario_id,),
-            )
-        ]
+        plan, _reductions, qty_after = engine.build_reductions(accounts, request)
 
-        plan = engine.plan_liquidation(accounts, orders, request)
+        order_changes: list = []
+        if plan["status"] == engine.FILLED:
+            # 减仓前的挂单合计按户在覆盖索引上聚合，不逐行拉取挂单。
+            order_totals = {
+                row["account_no"]: row["total_qty"]
+                for row in conn.execute(
+                    "SELECT account_no, SUM(qty) AS total_qty FROM orders "
+                    "WHERE scenario_id = ? GROUP BY account_no",
+                    (scenario_id,),
+                )
+            }
+            for account in accounts:
+                if account.account_no not in order_totals:
+                    continue
+                excess = order_totals[account.account_no] - qty_after[account.account_no]
+                if excess <= 0:
+                    continue
+                # 仅超额户才打开挂单游标，且 plan_order_shrink 在超额补满后
+                # 停止迭代，游标剩余（更旧的）挂单不会被读取。
+                cursor = _newest_orders_cursor(conn, scenario_id, account.account_no)
+                try:
+                    newest = (
+                        engine.ReduceOrder(
+                            seq=row["seq"],
+                            account_no=row["account_no"],
+                            side=row["side"],
+                            qty=row["qty"],
+                        )
+                        for row in cursor
+                    )
+                    changes = engine.plan_order_shrink(
+                        account.side,
+                        order_totals[account.account_no],
+                        qty_after[account.account_no],
+                        newest,
+                    )
+                finally:
+                    cursor.close()
+                order_changes.extend(changes)
+            order_changes.sort(key=lambda item: item["seq"])
+            plan["order_changes"] = order_changes
 
         next_no = conn.execute(
             "SELECT COALESCE(MAX(receipt_no), 0) + 1 FROM receipts WHERE scenario_id = ?",

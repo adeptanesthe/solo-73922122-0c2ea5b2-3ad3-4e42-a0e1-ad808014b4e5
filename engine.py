@@ -253,19 +253,20 @@ def allocate_reductions(
     )
 
 
-def plan_liquidation(
+def build_reductions(
     accounts: Sequence[Account],
-    orders: Sequence[ReduceOrder],
     request: LiquidationRequest,
-) -> dict:
-    """生成一份穿仓单的完整处理方案，不修改入参、不落库。
+    allocation: Optional[Allocation] = None,
+) -> Tuple[dict, List[dict], Dict[int, int]]:
+    """生成减仓分摊明细与每户减后仓位。
 
-    足额时给出每户减仓量、按破产价结算的盈亏，以及减仓后只减仓挂单的
-    收缩方案（从最新单起缩去超额，归零即撤）。不足时只报缺口。
+    返回 (result 骨架, reductions 明细, qty_after)。result 不含挂单收缩结果，
+    供纯内存方案与数据库流式方案共用。
     """
-    allocation = allocate_reductions(
-        accounts, request.lots, request.mark_price, request.direction
-    )
+    if allocation is None:
+        allocation = allocate_reductions(
+            accounts, request.lots, request.mark_price, request.direction
+        )
 
     result: dict = {
         "status": allocation.status,
@@ -279,7 +280,7 @@ def plan_liquidation(
         "total_pnl": 0,
     }
     if allocation.status == SHORTAGE:
-        return result
+        return result, [], {account.account_no: account.qty for account in accounts}
 
     by_no = {account.account_no: account for account in accounts}
     qty_after: Dict[int, int] = {account.account_no: account.qty for account in accounts}
@@ -309,11 +310,74 @@ def plan_liquidation(
                 "pnl": pnl,
             }
         )
+    result["total_pnl"] = total_pnl
+    return result, result["reductions"], qty_after
+
+
+def plan_order_shrink(
+    side: str,
+    order_total: int,
+    position_after: int,
+    newest_orders: Iterable[ReduceOrder],
+) -> List[dict]:
+    """单户挂单收缩：挂单合计超过减后仓位时，从最新（seq 最大）单起缩去超额。
+
+    归零即撤；未受影响的单不出现在变动清单。``newest_orders`` 只需要按
+    seq 从大到小提供可能触及的单，调用方可以只取超额所需的尾部若干张，
+    不必把该户全部挂单读入内存。
+    """
+    excess = order_total - position_after
+    if excess <= 0:
+        return []
+    changes: List[dict] = []
+    for order in newest_orders:
+        cut = min(order.qty, excess)
+        new_qty = order.qty - cut
+        excess -= cut
+        changes.append(
+            {
+                "seq": order.seq,
+                "account_no": order.account_no,
+                "side": side,
+                "qty_before": order.qty,
+                "qty_after": new_qty,
+                "action": "cancelled" if new_qty == 0 else "reduced",
+            }
+        )
+        # 超额补满立即停止：保证调用方的游标不会再读到更旧的挂单。
+        if excess <= 0:
+            break
+    if excess > 0:  # pragma: no cover - 账面约束（挂单合计 <= 持仓）保证不发生
+        raise AssertionError("order shrink could not cover excess")
+    changes.sort(key=lambda item: item["seq"])
+    return changes
+
+
+def plan_liquidation(
+    accounts: Sequence[Account],
+    orders: Sequence[ReduceOrder],
+    request: LiquidationRequest,
+) -> dict:
+    """生成一份穿仓单的完整处理方案，不修改入参、不落库。
+
+    足额时给出每户减仓量、按破产价结算的盈亏，以及减仓后只减仓挂单的
+    收缩方案（从最新单起缩去超额，归零即撤）。不足时只报缺口。
+    """
+    allocation = allocate_reductions(
+        accounts, request.lots, request.mark_price, request.direction
+    )
+    result, _reductions, qty_after = build_reductions(accounts, request, allocation)
+    if allocation.status == SHORTAGE:
+        return result
 
     # 只减仓挂单收缩：逐户比较减后仓位与挂单合计，从最新（seq 最大）单起缩。
     orders_by_account: Dict[int, List[ReduceOrder]] = {}
+    totals_by_account: Dict[int, int] = {}
     for order in orders:
         orders_by_account.setdefault(order.account_no, []).append(order)
+        totals_by_account[order.account_no] = (
+            totals_by_account.get(order.account_no, 0) + order.qty
+        )
 
     for account in sorted(accounts, key=lambda item: item.account_no):
         side_orders = [
@@ -323,27 +387,14 @@ def plan_liquidation(
         ]
         if not side_orders:
             continue
-        remaining = qty_after.get(account.account_no, account.qty)
-        excess = sum(order.qty for order in side_orders) - remaining
-        if excess <= 0:
-            continue
-        for order in sorted(side_orders, key=lambda item: item.seq, reverse=True):
-            if excess <= 0:
-                break
-            cut = min(order.qty, excess)
-            new_qty = order.qty - cut
-            excess -= cut
-            result["order_changes"].append(
-                {
-                    "seq": order.seq,
-                    "account_no": order.account_no,
-                    "side": order.side,
-                    "qty_before": order.qty,
-                    "qty_after": new_qty,
-                    "action": "cancelled" if new_qty == 0 else "reduced",
-                }
-            )
+        newest_first = sorted(side_orders, key=lambda item: item.seq, reverse=True)
+        changes = plan_order_shrink(
+            account.side,
+            totals_by_account.get(account.account_no, 0),
+            qty_after.get(account.account_no, account.qty),
+            newest_first,
+        )
+        result["order_changes"].extend(changes)
 
     result["order_changes"].sort(key=lambda item: item["seq"])
-    result["total_pnl"] = total_pnl
     return result
